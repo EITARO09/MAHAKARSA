@@ -15,12 +15,17 @@ $stmtUser = $pdo->prepare("SELECT * FROM users WHERE id = ?");
 $stmtUser->execute([$user_id]);
 $current_user = $stmtUser->fetch();
 
+// Hitung jumlah ajakan kolaborasi yang menunggu konfirmasi untuk user ini (Badge Notifikasi)
+$stmtCount = $pdo->prepare("SELECT COUNT(*) FROM kolaborasi WHERE penerima_id = ? AND status = 'Menunggu Kesepakatan'");
+$stmtCount->execute([$user_id]);
+$jumlah_ajakan_masuk = (int) $stmtCount->fetchColumn();
+
 // Ambil parameter Filter & Search
 $filter_karsa = $_GET['karsa'] ?? 'Semua';
 $keyword      = trim($_GET['q'] ?? '');
 
-// Query Dinamis menggunakan PDO Prepared Statements
-$sql = "SELECT * FROM users WHERE 1=1";
+// Query Daftar Mahasiswa (ADMIN DISEMBUNYIKAN)
+$sql = "SELECT * FROM users WHERE role = 'user'";
 $params = [];
 
 if ($filter_karsa === 'Karsa Riset') {
@@ -41,6 +46,67 @@ $sql .= " ORDER BY id DESC";
 $stmtMhs = $pdo->prepare($sql);
 $stmtMhs->execute($params);
 $daftar_mahasiswa = $stmtMhs->fetchAll();
+
+// SISTEM REKOMENDASI PARTNER (Skor Kecocokan)
+$stmtAllUsers = $pdo->prepare("SELECT * FROM users WHERE role = 'user' AND id != ?");
+$stmtAllUsers->execute([$user_id]);
+$kandidat_all = $stmtAllUsers->fetchAll();
+
+$my_skills = array_filter(array_map(function($s) {
+    return strtolower(trim($s));
+}, explode(',', $current_user['keahlian'] ?? '')));
+$my_karsa = $current_user['kategori_karsa'] ?? 'Keduanya';
+$my_prodi = strtolower(trim($current_user['prodi'] ?? ''));
+
+$rekomendasi = [];
+$stmtCekSertif = $pdo->prepare("SELECT COUNT(*) FROM sertifikat WHERE user_id = ?");
+
+foreach ($kandidat_all as $k) {
+    $skor = 0;
+    $alasan = [];
+
+    // Kecocokan Kategori Karsa (+40 poin)
+    if ($k['kategori_karsa'] === $my_karsa || $k['kategori_karsa'] === 'Keduanya' || $my_karsa === 'Keduanya') {
+        $skor += 40;
+        $alasan[] = 'Karsa cocok';
+    }
+
+    // Irisan Keahlian (+20 poin per skill yang sama)
+    $k_skills = array_filter(array_map(function($s) {
+        return strtolower(trim($s));
+    }, explode(',', $k['keahlian'] ?? '')));
+    $skill_sama = array_intersect($my_skills, $k_skills);
+    if (!empty($skill_sama)) {
+        $skor += count($skill_sama) * 20;
+        $alasan[] = count($skill_sama) . ' skill relevan';
+    }
+
+    // Kesamaan Program Studi (+15 poin)
+    if ($my_prodi !== '' && strtolower(trim($k['prodi'] ?? '')) === $my_prodi) {
+        $skor += 15;
+        $alasan[] = 'Satu prodi';
+    }
+
+    // Nilai Tambah Sertifikat (+10 poin)
+    $stmtCekSertif->execute([$k['id']]);
+    $jml_sertif = (int) $stmtCekSertif->fetchColumn();
+    if ($jml_sertif > 0) {
+        $skor += 10;
+        $alasan[] = 'Memiliki sertifikat';
+    }
+
+    if ($skor > 0) {
+        $k['skor_rekomendasi'] = $skor;
+        $k['alasan_rekomendasi'] = implode(' • ', $alasan);
+        $rekomendasi[] = $k;
+    }
+}
+
+// Urutkan berdasarkan skor tertinggi dan ambil 3 terbaik
+usort($rekomendasi, function($a, $b) {
+    return $b['skor_rekomendasi'] <=> $a['skor_rekomendasi'];
+});
+$rekomendasi_top = array_slice($rekomendasi, 0, 3);
 
 // Siapkan statement untuk mengambil sertifikat per mahasiswa
 $stmtSertif = $pdo->prepare("SELECT * FROM sertifikat WHERE user_id = ?");
@@ -78,10 +144,18 @@ $stmtSertif = $pdo->prepare("SELECT * FROM sertifikat WHERE user_id = ?");
             <img src="assets/logo 1.png" alt="Logo" height="36" onerror="this.style.display='none'">
             <span>MAHAKARSA</span>
         </a>
-        <div class="d-flex align-items-center gap-2">
-            <span class="text-white small d-none d-md-inline me-2">
+        <div class="d-flex align-items-center gap-2 flex-wrap">
+            <span class="text-white small d-none d-lg-inline me-2">
                 Halo, <strong><?= htmlspecialchars($_SESSION['user_nama'] ?? 'Mahasiswa') ?></strong>
             </span>
+            <a href="kolaborasi.php" class="btn btn-warning btn-sm fw-semibold text-dark position-relative">
+                <i class="bi bi-people-fill me-1"></i> Kolaborasi Saya
+                <?php if ($jumlah_ajakan_masuk > 0): ?>
+                    <span class="position-absolute top-0 start-100 translate-middle badge rounded-pill bg-danger">
+                        <?= $jumlah_ajakan_masuk ?>
+                    </span>
+                <?php endif; ?>
+            </a>
             <a href="edit_profil.php" class="btn btn-light btn-sm fw-semibold text-dark">
                 <i class="bi bi-person-gear me-1"></i> Edit Profil & Sertifikat
             </a>
@@ -104,15 +178,20 @@ $stmtSertif = $pdo->prepare("SELECT * FROM sertifikat WHERE user_id = ?");
         </div>
     <?php endif; ?>
 
-    <!-- Notifikasi Sukses Update Profil -->
+    <!-- Notifikasi Status -->
     <?php if (isset($_GET['status']) && $_GET['status'] === 'sukses'): ?>
         <div class="alert alert-success alert-dismissible fade show rounded-4" role="alert">
             <i class="bi bi-check-circle-fill me-2"></i>Profil dan data keahlian Anda berhasil disimpan ke database!
             <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
         </div>
+    <?php elseif (isset($_GET['status']) && $_GET['status'] === 'kesepakatan_batal'): ?>
+        <div class="alert alert-secondary alert-dismissible fade show rounded-4" role="alert">
+            <i class="bi bi-info-circle-fill me-2"></i>Ajakan kolaborasi ditolak. Silakan cari partner kolaborasi lain di bawah ini.
+            <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+        </div>
     <?php endif; ?>
 
-    <!-- Header Pencarian & Filter Karsa (Sesuai Flowchart) -->
+    <!-- Header Pencarian & Filter Karsa -->
     <div class="card border-0 shadow-sm rounded-4 mb-4">
         <div class="card-body p-4">
             <div class="row align-items-center g-3">
@@ -154,6 +233,42 @@ $stmtSertif = $pdo->prepare("SELECT * FROM sertifikat WHERE user_id = ?");
             </div>
         </div>
     </div>
+
+    <!-- Section Sistem Rekomendasi Partner -->
+    <?php if (!empty($rekomendasi_top) && empty($keyword) && $filter_karsa === 'Semua'): ?>
+    <div class="mb-4">
+        <div class="d-flex align-items-center mb-3">
+            <i class="bi bi-stars text-warning fs-4 me-2"></i>
+            <h5 class="fw-bold mb-0">Rekomendasi Partner Untuk Anda</h5>
+        </div>
+        <div class="row g-3">
+            <?php foreach ($rekomendasi_top as $rek): ?>
+                <div class="col-md-4">
+                    <div class="card border-0 shadow-sm rounded-4 h-100" style="border-left: 4px solid #F39C00 !important;">
+                        <div class="card-body p-3 d-flex flex-column">
+                            <div class="d-flex justify-content-between align-items-start mb-2">
+                                <span class="badge bg-warning text-dark">
+                                    <i class="bi bi-lightning-fill"></i> Skor <?= $rek['skor_rekomendasi'] ?>
+                                </span>
+                                <small class="text-muted"><?= htmlspecialchars($rek['kategori_karsa']) ?></small>
+                            </div>
+                            <h6 class="fw-bold mb-1"><?= htmlspecialchars($rek['nama']) ?></h6>
+                            <p class="text-muted small mb-2"><?= htmlspecialchars($rek['prodi'] ?: '-') ?></p>
+                            <p class="small text-success mb-3">
+                                <i class="bi bi-check2-circle me-1"></i><?= htmlspecialchars($rek['alasan_rekomendasi']) ?>
+                            </p>
+                            <button type="button" class="btn btn-outline-brand btn-sm mt-auto w-100"
+                                    data-bs-toggle="modal" data-bs-target="#modalProfil<?= $rek['id'] ?>">
+                                Lihat Profil & Kontak
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            <?php endforeach; ?>
+        </div>
+    </div>
+    <hr class="my-4">
+    <?php endif; ?>
 
     <!-- Grid Daftar Profil Mahasiswa -->
     <div class="row g-4">
@@ -197,7 +312,12 @@ $stmtSertif = $pdo->prepare("SELECT * FROM sertifikat WHERE user_id = ?");
                             </div>
 
                             <!-- Nama & Prodi -->
-                            <h5 class="fw-bold mb-1"><?= htmlspecialchars($mhs['nama']) ?></h5>
+                            <h5 class="fw-bold mb-1">
+                                <?= htmlspecialchars($mhs['nama']) ?>
+                                <?php if ($mhs['id'] == $user_id): ?>
+                                    <span class="badge bg-secondary ms-1" style="font-size: 0.7rem;">Anda</span>
+                                <?php endif; ?>
+                            </h5>
                             <p class="text-muted small mb-3">
                                 <i class="bi bi-mortarboard me-1"></i> <?= htmlspecialchars($mhs['prodi'] ?: 'Program Studi belum diisi') ?>
                             </p>
@@ -232,7 +352,7 @@ $stmtSertif = $pdo->prepare("SELECT * FROM sertifikat WHERE user_id = ?");
                     </div>
                 </div>
 
-                <!-- Modal Detail Profil Mahasiswa (Cek Keahlian, Sertifikat & Hubungi Kontak) -->
+                <!-- Modal Detail Profil Mahasiswa (Cek Keahlian, Sertifikat, Kontak & Ajukan Kesepakatan) -->
                 <div class="modal fade" id="modalProfil<?= $mhs['id'] ?>" tabindex="-1" aria-hidden="true">
                     <div class="modal-dialog modal-dialog-centered modal-lg">
                         <div class="modal-content border-0 rounded-4">
@@ -247,8 +367,8 @@ $stmtSertif = $pdo->prepare("SELECT * FROM sertifikat WHERE user_id = ?");
                                 <h6 class="fw-bold">Tentang & Tujuan Kolaborasi</h6>
                                 <p class="text-secondary"><?= nl2br(htmlspecialchars($mhs['deskripsi_diri'] ?: 'Belum ada deskripsi diri.')) ?></p>
 
-                                <h6 class="fw-bold mt-4">Keahlian yang Dikuasai</h6>
-                                <div class="d-flex flex-wrap gap-2 mb-4">
+                                <h6 class="fw-bold mt-3">Keahlian yang Dikuasai</h6>
+                                <div class="d-flex flex-wrap gap-2 mb-3">
                                     <?php if (!empty($skills)): ?>
                                         <?php foreach ($skills as $skill): ?>
                                             <span class="badge badge-skill px-3 py-2"><?= htmlspecialchars($skill) ?></span>
@@ -260,7 +380,7 @@ $stmtSertif = $pdo->prepare("SELECT * FROM sertifikat WHERE user_id = ?");
 
                                 <h6 class="fw-bold">Sertifikat Pendukung</h6>
                                 <?php if (count($list_sertifikat) > 0): ?>
-                                    <div class="list-group mb-4">
+                                    <div class="list-group mb-3">
                                         <?php foreach ($list_sertifikat as $sertif): ?>
                                             <a href="uploads/sertifikat/<?= htmlspecialchars($sertif['file_sertifikat']) ?>" target="_blank" 
                                                class="list-group-item list-group-item-action d-flex justify-content-between align-items-center">
@@ -270,12 +390,12 @@ $stmtSertif = $pdo->prepare("SELECT * FROM sertifikat WHERE user_id = ?");
                                         <?php endforeach; ?>
                                     </div>
                                 <?php else: ?>
-                                    <p class="text-muted small fst-italic mb-4">Belum ada sertifikat pendukung yang diunggah.</p>
+                                    <p class="text-muted small fst-italic mb-3">Belum ada sertifikat pendukung yang diunggah.</p>
                                 <?php endif; ?>
 
                                 <!-- Kontak Tertera (WhatsApp / LinkedIn / Email) -->
                                 <div class="bg-light p-3 rounded-3 border">
-                                    <h6 class="fw-bold mb-2">Hubungi via Kontak Tertera:</h6>
+                                    <h6 class="fw-bold mb-2">1. Hubungi via Kontak Tertera untuk Diskusi Awal:</h6>
                                     <div class="d-flex flex-wrap gap-2">
                                         <?php if (!empty($wa_number)): ?>
                                             <a href="<?= $link_wa ?>" target="_blank" class="btn btn-success btn-sm">
@@ -294,6 +414,38 @@ $stmtSertif = $pdo->prepare("SELECT * FROM sertifikat WHERE user_id = ?");
                                         </a>
                                     </div>
                                 </div>
+
+                                <!-- Form Ajukan Kesepakatan Kolaborasi (POST ke kolaborasi.php) -->
+                                <?php if ($mhs['id'] != $user_id): ?>
+                                <div class="mt-3 p-3 rounded-3 border" style="background-color: #fdf2f4; border-color: #f8d7df !important;">
+                                    <form method="POST" action="kolaborasi.php">
+                                        <h6 class="fw-bold mb-2" style="color: #9E1538;">2. Sudah Berdiskusi? Ajukan Kesepakatan Kolaborasi:</h6>
+                                        <input type="hidden" name="penerima_id" value="<?= $mhs['id'] ?>">
+                                        <div class="row g-2">
+                                            <div class="col-md-4">
+                                                <select name="jenis_karsa" class="form-select form-select-sm" required>
+                                                    <option value="Karsa Riset">Karsa Riset</option>
+                                                    <option value="Karsa Kerja">Karsa Kerja</option>
+                                                </select>
+                                            </div>
+                                            <div class="col-md-8">
+                                                <input type="text" name="judul_proyek" class="form-control form-control-sm" placeholder="Judul Riset / Proyek Freelance" required>
+                                            </div>
+                                            <div class="col-12">
+                                                <input type="text" name="skill_ditawarkan" class="form-control form-control-sm" placeholder="Skill yang Anda tawarkan sebagai gantinya (misal: Olah Data / Frontend)" required>
+                                            </div>
+                                            <div class="col-12">
+                                                <textarea name="catatan" class="form-control form-control-sm" rows="2" placeholder="Pembagian tugas atau rincian kesepakatan singkat..."></textarea>
+                                            </div>
+                                            <div class="col-12 d-grid mt-2">
+                                                <button type="submit" name="ajukan_kesepakatan" class="btn btn-brand btn-sm fw-semibold">
+                                                    <i class="bi bi-send-check me-1"></i> Ajukan Kesepakatan Kolaborasi
+                                                </button>
+                                            </div>
+                                        </div>
+                                    </form>
+                                </div>
+                                <?php endif; ?>
                             </div>
                         </div>
                     </div>

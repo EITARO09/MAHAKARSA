@@ -8,6 +8,7 @@ if (!isset($_SESSION['user_id'])) {
 }
 
 $user_id = $_SESSION['user_id'];
+$error_upload = '';
 
 // Ambil data user saat ini
 $stmt = $pdo->prepare("SELECT * FROM users WHERE id = ?");
@@ -30,27 +31,47 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $update->execute([$prodi, $kategori_karsa, $keahlian, $deskripsi_diri, $whatsapp, $linkedin, $user_id]);
 
     // Proses Unggah Sertifikat Pendukung (jika diisi)
-    if (!empty($_FILES['file_sertifikat']['name']) && !empty($_POST['nama_sertifikat'])) {
-        $nama_sertif = trim($_POST['nama_sertifikat']);
-        $folder = "uploads/sertifikat/";
-        if (!is_dir($folder)) {
-            mkdir($folder, 0777, true);
-        }
+    if (!empty($_FILES['file_sertifikat']['name'])) {
+        if (empty(trim($_POST['nama_sertifikat'] ?? ''))) {
+            $error_upload = "Judul sertifikat wajib diisi jika Anda mengunggah file.";
+        } else {
+            $nama_sertif = trim($_POST['nama_sertifikat']);
+            $max_size    = 2 * 1024 * 1024; // 2 MB dalam bytes
+            $file_size   = $_FILES['file_sertifikat']['size'];
+            $file_error  = $_FILES['file_sertifikat']['error'];
+            $ext         = strtolower(pathinfo($_FILES['file_sertifikat']['name'], PATHINFO_EXTENSION));
+            $allowed     = ['pdf', 'jpg', 'jpeg', 'png'];
 
-        $ext = strtolower(pathinfo($_FILES['file_sertifikat']['name'], PATHINFO_EXTENSION));
-        $allowed = ['pdf', 'jpg', 'jpeg', 'png'];
-
-        if (in_array($ext, $allowed)) {
-            $file_name = "sertif_" . $user_id . "_" . time() . "." . $ext;
-            if (move_uploaded_file($_FILES['file_sertifikat']['tmp_name'], $folder . $file_name)) {
-                $ins = $pdo->prepare("INSERT INTO sertifikat (user_id, nama_sertifikat, file_sertifikat) VALUES (?, ?, ?)");
-                $ins->execute([$user_id, $nama_sertif, $file_name]);
+            if ($file_error !== UPLOAD_ERR_OK) {
+                $error_upload = "Terjadi kesalahan saat mengunggah file. Pastikan ukuran file tidak melebihi batas server.";
+            } elseif (!in_array($ext, $allowed)) {
+                $error_upload = "Format file tidak didukung. Gunakan PDF, JPG, JPEG, atau PNG.";
+            } elseif ($file_size > $max_size) {
+                $error_upload = "Ukuran file sertifikat terlalu besar! Maksimal 2 MB.";
+            } else {
+                $folder = "uploads/sertifikat/";
+                if (!is_dir($folder)) {
+                    mkdir($folder, 0777, true);
+                }
+                $file_name = "sertif_" . $user_id . "_" . time() . "." . $ext;
+                if (move_uploaded_file($_FILES['file_sertifikat']['tmp_name'], $folder . $file_name)) {
+                    $ins = $pdo->prepare("INSERT INTO sertifikat (user_id, nama_sertifikat, file_sertifikat) VALUES (?, ?, ?)");
+                    $ins->execute([$user_id, $nama_sertif, $file_name]);
+                } else {
+                    $error_upload = "Gagal menyimpan file sertifikat ke server.";
+                }
             }
         }
     }
 
-    header("Location: dashboard.php?status=sukses");
-    exit;
+    if (empty($error_upload)) {
+        header("Location: dashboard.php?status=sukses");
+        exit;
+    }
+
+    // Refresh data user agar form menampilkan input terbaru saat terjadi error upload
+    $stmt->execute([$user_id]);
+    $user = $stmt->fetch();
 }
 
 // Ambil sertifikat yang sudah diunggah
@@ -65,6 +86,7 @@ $sertifikat_user = $stmtSertif->fetchAll();
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Edit Profil - Mahakarsa</title>
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.1/font/bootstrap-icons.css">
     <style>
         body { font-family: 'Segoe UI', sans-serif; background-color: #f8fafc; }
         .card-header-brand { background-color: #9E1538; color: #fff; }
@@ -82,6 +104,13 @@ $sertifikat_user = $stmtSertif->fetchAll();
                     <small>Lengkapi profil dan sertifikat pendukung untuk ditampilkan di Dashboard Mahakarsa.</small>
                 </div>
                 <div class="card-body p-4">
+                    <?php if (!empty($error_upload)): ?>
+                        <div class="alert alert-danger alert-dismissible fade show rounded-3" role="alert">
+                            <i class="bi bi-exclamation-circle-fill me-2"></i><?= htmlspecialchars($error_upload) ?>
+                            <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+                        </div>
+                    <?php endif; ?>
+
                     <form method="POST" enctype="multipart/form-data">
                         <div class="row g-3">
                             <div class="col-md-6">
@@ -122,7 +151,7 @@ $sertifikat_user = $stmtSertif->fetchAll();
                                 <input type="text" name="nama_sertifikat" class="form-control" placeholder="Contoh: Sertifikat Kompetensi Web Developer">
                             </div>
                             <div class="col-md-6">
-                                <label class="form-label">File Sertifikat (PDF / JPG / PNG)</label>
+                                <label class="form-label">File Sertifikat (PDF / JPG / PNG, Maks. 2 MB)</label>
                                 <input type="file" name="file_sertifikat" class="form-control" accept=".pdf,.jpg,.jpeg,.png">
                             </div>
 
@@ -151,5 +180,6 @@ $sertifikat_user = $stmtSertif->fetchAll();
         </div>
     </div>
 </div>
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js"></script>
 </body>
 </html>
